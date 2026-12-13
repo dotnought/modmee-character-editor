@@ -1,0 +1,44 @@
+name: Build Modmee (Windows)
+
+on:
+  push:
+    branches:
+      - modmee-0.31.17-bugfix
+    paths:
+      - 'source/**'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Check out Modmee
+        uses: actions/checkout@v4
+      - name: Check out VISE SDK
+        uses: actions/checkout@v4
+        with:
+          repository: letilav0/VISE
+          ref: 32986edae79c542461b46939e94a2f761727a8ee
+          path: vise-sdk
+          persist-credentials: false
+      - name: Configure
+        shell: pwsh
+        run: cmake -S source -B build -G "Visual Studio 17 2022" -A x64 "-DVISE_SDK=$env:GITHUB_WORKSPACE/vise-sdk/sdk/include"
+      - name: Compile release
+        run: cmake --build build --config Release --parallel
+      - name: Package replacement binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package/plugins/modmee_core | Out-Null
+          Copy-Item build/Release/modmee.asi package/plugins/modmee.asi
+          Copy-Item build/Release/modmee_core.dll package/plugins/modmee_core/modmee_core.dll
+      - name: Upload Modmee binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: modmee-windows-x64
+          path: package/
+          if-no-files-found: error
