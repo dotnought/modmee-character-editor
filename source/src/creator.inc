@@ -3122,6 +3122,7 @@ void cc_slot_load(int n)
     std::string look;
     const int marks_was = g_cc_marks;
     if (!cc_load_from(cc_slot_file(n), &look)) {
+        g_cc_undo.pop_back();
         g_cc_note = "Could not load this character.";
         return;
     }
@@ -5038,7 +5039,8 @@ void wself_tick()
                 if (!over.empty() && !edge && (!sn.sample_at || g_now >= sn.sample_at) &&
                     gt_who_of(p) == other && !wself_standin(p,h) && !world_body_activity(other)) {
                     const auto worn = capture(h);
-                    if (story_body::own(other,story_body::inspect(worn)) || (companion && wself_selected(other,worn))) {
+                    if (!contains(worn, 0x7998a2d4) &&
+                        (story_body::own(other,story_body::inspect(worn)) || (companion && wself_selected(other,worn)))) {
                         if (const auto st = store_of(p))
                             for (const auto& d : dofs_of(st))
                                 if (const auto it = over.find(d.id); it != over.end())
@@ -7781,7 +7783,9 @@ void wself_follow_tick()
         who_seen = who;
         wait();
     }
-    if ((who != PERSCHAR_LUCIA && who != PERSCHAR_JASON) || g_cc.open || g_subj.on || g_bs_on || !who_fresh() || in_load() || un_manual_on() || shower_active(who) || game_layers(who) || wd_at_work()) {
+    if ((who != PERSCHAR_LUCIA && who != PERSCHAR_JASON) || g_cc.open || g_subj.on || g_bs_on ||
+        !who_fresh() || in_load() || un_manual_on() || shower_active(who) ||
+        (game_layers(who) && !gt_saved_set(who)) || wd_at_work()) {
         wait();
         return;
     }
