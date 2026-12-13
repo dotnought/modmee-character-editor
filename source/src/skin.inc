@@ -1061,8 +1061,14 @@ struct SkWant {
 std::vector<SkWant> g_sk_wants;                   // now
 std::unordered_map<uint64_t, double> g_sk_clear;  // models that had a tone: their people lose ours (until then)
 std::unordered_map<uint64_t, int> g_sk_test;      // test command: model -> tone (not saved)
-// The last loaded choices for each story character, including the one not played.
-int g_sk_lucia = 0, g_sk_jason = 0;
+// The last loaded choice for each story character. Hair colour also uses
+// the last stable model observed for each character.
+struct SkChar {
+    uint32_t who;
+    uint64_t model = 0;
+    int pct = 0;
+};
+SkChar g_sk_chars[] = {{PERSCHAR_LUCIA}, {PERSCHAR_JASON}};
 uint64_t sk_model_of(uintptr_t ent)
 {
     uintptr_t arch = 0;
@@ -1083,11 +1089,18 @@ void sk_chars_tick()
         g_cc_who != g_who_played || !who_fresh())
         return;
     const auto model = sk_model_of(g_subj.on ? g_subj.ptr : real_player_ptr());
-    const int want = sk_pair(g_cc_skin, g_cc_warmth);
-    if (g_cc_who == PERSCHAR_LUCIA && sk_lucia_model(model))
-        g_sk_lucia = want;
-    else if (g_cc_who == PERSCHAR_JASON && model == CC_DOLL_JASON)
-        g_sk_jason = want;
+    auto& c = g_sk_chars[g_cc_who == PERSCHAR_JASON ? 1 : 0];
+    if (c.who != g_cc_who || (c.who == PERSCHAR_LUCIA ? !sk_lucia_model(model) : model != CC_DOLL_JASON))
+        return;
+    c.pct = sk_pair(g_cc_skin, g_cc_warmth);
+
+    static uint32_t last_who = 0;
+    static uint64_t last_model = 0;
+    static double since = 0;
+    if (c.who != last_who || model != last_model)
+        last_who = c.who, last_model = model, since = g_now;
+    if (g_now - since >= 2.0)
+        c.model = model;
 }
 void sk_wants(std::vector<SkWant>& w)
 {
@@ -1103,9 +1116,9 @@ void sk_wants(std::vector<SkWant>& w)
             }
         w.push_back({m, pct});
     };
-    add(CC_DOLL_MODEL, g_sk_lucia);
-    add(g_lucia_model, g_sk_lucia);
-    add(CC_DOLL_JASON, g_sk_jason);
+    add(CC_DOLL_MODEL, g_sk_chars[0].pct);
+    add(g_lucia_model, g_sk_chars[0].pct);
+    add(CC_DOLL_JASON, g_sk_chars[1].pct);
     // Unsaved skin edits belong only to the editor copy. Never publish them by model.
     for (const NpcEdit& e : g_npc_edits)
         if (e.skin && !sk_story_model(e.model) && !model_child(e.model))
