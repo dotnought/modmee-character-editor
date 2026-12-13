@@ -345,16 +345,10 @@ std::string orig_list(const std::vector<Item>& v)
 }
 bool orig_match_say(const char* when, uint32_t who, const std::vector<Item>& copy, const std::vector<Item>& real, const char* note)
 {
-    const auto has = [](const std::vector<Item>& v, const Item& i) {
-        return std::any_of(v.begin(), v.end(), [&](const Item& x) { return x.h == i.h && x.v == i.v; });
-    };
+    const auto before = [](const Item& a, const Item& b) { return a.h != b.h ? a.h < b.h : a.v < b.v; };
     std::vector<Item> only_copy, only_real;
-    for (const auto& i : copy)
-        if (!has(real, i))
-            only_copy.push_back(i);
-    for (const auto& i : real)
-        if (!has(copy, i))
-            only_real.push_back(i);
+    std::set_difference(copy.begin(), copy.end(), real.begin(), real.end(), std::back_inserter(only_copy), before);
+    std::set_difference(real.begin(), real.end(), copy.begin(), copy.end(), std::back_inserter(only_real), before);
     const bool eq = !copy.empty() && copy == real;  // both sorted by hash and variant
     logf("match: %s - %s: the editor's copy %zu pieces, the played one %zu pieces, equal=%d%s; only on the copy:%s; only on the played one:%s", when,
          orig_name(who), copy.size(), real.size(), eq ? 1 : 0, note, only_copy.empty() ? " none" : orig_list(only_copy).c_str(),
@@ -426,7 +420,8 @@ void orig_match_tick()
     const bool late = g_now - m.since > 45.0;
     const bool report_only = m.who == PERSCHAR_JASON;
     const bool pending = !report_only && wd_exact_live(m.who);
-    const bool busy = !me.valid() || g_wd_keep.st == 1 || (pending && !g_wd_exact.puts) ||
+    const bool busy = !me.valid() || g_wd_keep.st == 1 || g_game_cut || shower_active(m.who) ||
+                      (pending && !g_wd_exact.confirmed && !g_wd_exact.attempts) ||
                       g_own_back_real || coll_valid(g_pending) || g_ol_back_real || g_ol_kick_real || g_ol_backing_real;
     if (busy && !late) {
         m.same = 0;
@@ -471,13 +466,12 @@ void orig_match_tick()
             logf("portrait: updated %08x from %zu confirmed editor pieces",m.who,w.items.size());
         }
     }
-    if (!eq && !m.again && pending && wd_exact_again(m.who)) {
+    if (!eq && !late && !busy && !m.again && pending && wd_exact_again(m.who)) {
         logf("match: at the close - not equal: the copy's %zu pieces go on %s once more", copy.size(), orig_name(m.who));
         m.st = 3, m.since = g_now, m.same = 0, m.last.clear(), m.again = true, m.copy_seen = copy;
         return;
     }
-    if (!eq && m.again && pending)
-        g_wd_exact = WdExact{};  // two stable mismatches: resume regular look reconciliation
+    if (pending) g_wd_exact = {};  // the continuous keeper follows the saved set from here
     m = OrigMatch{};
 }
 void orig_tick_one(OrigDue& d);

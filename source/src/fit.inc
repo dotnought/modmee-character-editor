@@ -174,6 +174,7 @@ const CfBone CF_BONES[] = {
     {"skel_r_hand", 7}
 };
 struct CfEnt {
+    int bone = -1;
     int slot = -1, grp = 0, pslot = -1, fol = -1;  // fol: the jiggle spring this bone goes along with, fw: how much of it
     float fw = 0;
     float bt[3] = {}, lt[3] = {};
@@ -329,12 +330,12 @@ void cf_bind(bool say)
         if (S->off[b.grp] == 0 && fol < 0)
             continue;
         CfEnt& e = S->e[S->n++];
-        e.slot = slot, e.grp = b.grp;
+        e.bone = bi, e.slot = slot, e.grp = b.grp;
         followers += fol >= 0;
         ++per[b.grp];
         if (live && live->skel == S->skel)  // keep what is known about the game's own values
             for (int i = 0; i < live->n; ++i)
-                if (live->e[i].slot == slot)
+                if (live->e[i].bone == bi && live->e[i].slot == slot)
                     e = live->e[i], e.grp = b.grp;
         e.pslot = pslot, e.fol = fol, e.fw = fw;
     }
@@ -374,6 +375,7 @@ void cf_tick()
     }
     static uintptr_t last_skel = 0;
     static int last_slots = 0;
+    static uint32_t last_dress = 0;
     static double next_look = 0;
     CfSet* live = g_cf_live.load();
     static float jg_was[2] = {-1, -1};
@@ -389,8 +391,10 @@ void cf_tick()
     if (g_now >= next_look) {  // another body or other clothes (the garment bones come and go with them): bind again
         next_look = g_now + 1.0;
         StSkel s;
-        if (cf_need() && st_open(player_ptr(), s) && (s.obj != last_skel || s.n != last_slots || !live)) {
-            last_skel = s.obj, last_slots = s.n;
+        const auto dress = g_story_dresses.load();
+        if (cf_need() && st_open(player_ptr(), s) &&
+            (s.obj != last_skel || s.n != last_slots || dress != last_dress || !live)) {
+            last_skel = s.obj, last_slots = s.n, last_dress = dress;
             again = true;
         }
     }

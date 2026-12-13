@@ -261,7 +261,6 @@ void story_repair_tick()
     if (hidden) {
         // Alpha and visibility affect the entire ped. Leave intentional cinematic hides alone.
         if (!bs_ask(0xB7CB1BED799F158EULL) || bs_ask(0xCE552407408387F8ULL)) return;
-        if (visible == 0) cc_vis_untangle("body repair after re-dress");
         bs_vis(me, true);
         logf("body repair: %s visibility restored from visible=%d alpha=%d, now %d/%d",
              orig_name(who), visible, alpha, bs_q(bsn::IS_ENTITY_VISIBLE, me), story_alpha(me));

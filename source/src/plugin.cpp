@@ -35,6 +35,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -2969,14 +2970,16 @@ bool look_load()
 }
 
 // Lucia's own slider choices read from her file: for her copies while another character is played.
-const std::unordered_map<uint32_t, float>& lucia_over()
+const std::unordered_map<uint32_t, float>& saved_body_controls(bool jason)
 {
-    static std::unordered_map<uint32_t, float> m;
-    static double next = 0;
+    static std::unordered_map<uint32_t, float> values[2];
+    static double read_at[2]{};
+    auto& m = values[jason];
+    auto& next = read_at[jason];
     if (g_now >= next) {
         next = g_now + 5.0;
         m.clear();
-        if (FILE* f = _wfopen((g_dir / L"modmee_character.txt").c_str(), L"rb")) {
+        if (FILE* f = _wfopen((g_dir / (jason ? L"modmee_character_072b3ff4.txt" : L"modmee_character.txt")).c_str(), L"rb")) {
             char line[160];
             while (fgets(line, sizeof line, f)) {
                 unsigned id = 0;
@@ -3020,7 +3023,7 @@ struct F5ModelControls {
     bool streaming = false;
     double changed = -1e9;
     static constexpr double settle = 0.55;
-    void observe(uintptr_t ped, bool retry)
+    void observe(uintptr_t ped, bool retry, const std::unordered_map<uint32_t, float>& overrides)
     {
         const auto seq = g_subj.on ? dresses : g_story_dresses.load();
         // A second pick can replace the queued outfit. The last callback may
@@ -3033,6 +3036,10 @@ struct F5ModelControls {
         dresses = seq;
         streaming = pending;
         changed = g_now;
+        for (const auto& [id, value] : overrides) {
+            left.erase(id);
+            resets.erase(id);
+        }
         for (auto& [id, r] : resets) {
             r.due = g_now + settle;
             r.wrote = -1;
@@ -3108,14 +3115,18 @@ struct F5ModelControls {
     }
 };
 std::unordered_map<uint64_t, F5ModelControls> g_f5_models;
-F5ModelControls* f5_controls(uint64_t model)
+F5ModelControls g_f5_preview;
+F5ModelControls* f5_controls(uintptr_t ped)
 {
-    return g_cfg.f5_session_yield && model ? &g_f5_models[model] : nullptr;
+    if (!g_cfg.f5_session_yield || !ped) return nullptr;
+    if (g_subj.on && ped == g_subj.ptr) return &g_f5_preview;
+    const auto model = sk_model_of(ped);
+    return model ? &g_f5_models[model] : nullptr;
 }
 void cc_retry_slider(uint32_t id, bool direct = true)
 {
     g_cc_retry.insert(id);
-    if (auto* controls = f5_controls(sk_model_of(player_ptr()))) {
+    if (auto* controls = f5_controls(player_ptr())) {
         if (direct)
             controls->edit(id, g_cc_over.count(id) != 0);
         else {  // randomized values never override a prior yield
@@ -3136,8 +3147,8 @@ void do_shape(uintptr_t ped, bool copy = false, uint32_t copy_who = PERSCHAR_LUC
     // Until the readback commits a full pick, the sliders belong to the
     // outgoing actor. Retain them for Undo without writing them to the donor.
     static const std::unordered_map<uint32_t, float> no_edits;
-    const auto& over = foreign ? lucia_over() : full_pending(g_who_played) ? no_edits : g_cc_over;
-    if (!g_shape_ok || g_cc_busy || (base->empty() && over.empty()))
+    const auto& over = foreign ? saved_body_controls(false) : full_pending(g_who_played) ? no_edits : g_cc_over;
+    if (!g_shape_ok || g_cc_busy)
         return;
     // the base look's values with the character creator's own on top
     static std::vector<std::pair<uint32_t, float>> eff;
@@ -3168,13 +3179,14 @@ void do_shape(uintptr_t ped, bool copy = false, uint32_t copy_who = PERSCHAR_LUC
         return;
     const auto cur = dofs_of(s);
     const uint64_t model = g_cfg.f5_session_yield ? sk_model_of(ped) : 0;
-    auto* session = f5_controls(model);
+    auto* session = copy ? nullptr : f5_controls(ped);
     // The story characters share one ped: what was written for the one played before and is not part of this
     // one's body goes back to 0, if the game left it as we wrote it (Jason's values stayed on Lucia).
     static std::unordered_map<uint32_t, float> wrote;
     static uint32_t wrote_who = 0;
     static uintptr_t wrote_ped = 0;
-    if (!copy && (wrote_who != g_who_played || wrote_ped != ped)) {
+    const bool real = !copy && !g_subj.on && ped == real_player_ptr();
+    if (real && (wrote_who != g_who_played || wrote_ped != ped)) {
         if (wrote_ped == ped && wrote_who && g_who_played) {
             int z = 0;
             for (auto& [id, wv] : wrote) {
@@ -3221,20 +3233,16 @@ void do_shape(uintptr_t ped, bool copy = false, uint32_t copy_who = PERSCHAR_LUC
         fights_load = g_load_over_gen, fights_src = g_src_active, fights_who = g_who_played;
         by_ped.clear();
     }
-    // A cutscene copy can run before the owner on a slot load or undo.
-    static uint32_t retry_owner = 0;
-    if (g_cc_retry_all) {
-        retry_owner = g_who_played;
+    const bool target = !copy && ped == player_ptr() && g_cc_who == g_who_played &&
+                        (!g_subj.on || (!g_subj.cross && g_subj.who == g_who_played)) &&
+                        story_model(g_who_played, ped);
+    const bool retry = target && g_cc_retry_all;
+    if (retry) {
         g_cc_retry_all = false;
         by_ped.clear();
     }
-    const bool active = session && !copy && !over.empty() && !g_bs_on && g_cc_who == g_who_played &&
-                        (!g_subj.on || (!g_subj.cross && g_subj.who == g_who_played)) &&
-                        ped == player_ptr() && story_model(g_who_played, ped);
-    if (active) {
-        session->observe(ped, retry_owner == g_who_played);
-        retry_owner = 0;
-    }
+    const bool active = session && target && !g_bs_on;
+    if (active) session->observe(ped, retry, over);
     for (uint32_t id : g_cc_retry)  // a slider just moved: try that control again (on every body)
         for (auto& [bp, pf] : by_ped) {
             pf.fights.erase(id);
@@ -3245,7 +3253,7 @@ void do_shape(uintptr_t ped, bool copy = false, uint32_t copy_who = PERSCHAR_LUC
     static uintptr_t played_ped = 0;
     // F5's subject also calls do_shape with copy=false. Keep the actual player's
     // entry protected during the periodic sweep even with many stand-ins.
-    if (!copy && !(g_subj.on && ped == g_subj.ptr))
+    if (real)
         played_ped = ped;
     if (by_ped.size() > 24 || (!by_ped.count(ped) && by_ped.size() > 8))
         for (auto bi = by_ped.begin(); bi != by_ped.end();)  // gone peds (and an address used again later starts fresh)
@@ -3271,8 +3279,8 @@ void do_shape(uintptr_t ped, bool copy = false, uint32_t copy_who = PERSCHAR_LUC
                     fights.erase(id);  // confirmed on a later read
             }
             if (!probe) {
-                if (session)
-                    ++present;  // still on the body for the stand-in's settled test
+                if (it->has)
+                    ++present;
                 continue;
             }
         }
@@ -3320,7 +3328,7 @@ void do_shape(uintptr_t ped, bool copy = false, uint32_t copy_who = PERSCHAR_LUC
                 what += b;
             }
             set_param(s, id, v);
-            if (!copy)
+            if (real)
                 wrote[id] = v;
             ++n;
         } else if (session) {
@@ -3388,19 +3396,20 @@ void do_shape(uintptr_t ped, bool copy = false, uint32_t copy_who = PERSCHAR_LUC
 // world copy's up to 40 times per control. 1 written, 0 nothing to do, -1 left to the game.
 struct CtlHold {
     std::unordered_map<uint32_t, CtlFight> f;
+    F5ModelControls session;
     std::unordered_map<uint32_t, float> let_go;  // id -> our value when it was let go (a new value of ours: tried again)
 };
 int ctl_put(CtlHold& H, uintptr_t st, uint32_t id, float v, bool has, float gv, bool user, int cap, double win, const char* who, uintptr_t ped,
             uint64_t body_model = 0)
 {
-    if (auto* session = f5_controls(body_model)) {
-        if (session->left.count(id))
+    if (g_cfg.f5_session_yield && body_model) {
+        if (H.session.left.count(id))
             return -1;
         if (has && std::fabs(gv - v) <= 2e-3f) {
             H.f.erase(id);
             return 0;
         }
-        if (session->skip(H.f[id], body_model, id, v, gv, who))
+        if (H.session.skip(H.f[id], body_model, id, v, gv, who))
             return -1;
         set_param(st, id, v);
         return 1;
@@ -4614,6 +4623,10 @@ bool sync_story_actor()
                          (last_load != g_load_over_gen && g_load_had_screen);
     if ((!ready && !waiting) || (ready && (waiting || changed))) {
         g_shape_hold = g_frame_ped = g_other_frame_ped = 0;
+        g_fs_live.store(nullptr, std::memory_order_release);
+        g_cf_live.store(nullptr, std::memory_order_release);
+        g_jg_live.store(nullptr, std::memory_order_release);
+        g_fs_dirty = g_cf_dirty = g_jg_dirty = true;
         g_cap = Cap::None;
         g_cap_saved.clear();
         if (coll_valid(g_pending)) {
@@ -5345,10 +5358,8 @@ void VISE_CALL on_tick(void*, double dt)
                 g_shape_base = &g_ol.dofs;
             else if (g_subj.on && op == g_subj.ptr && g_subj.who == who && !g_subj.preview_defaults.empty())
                 g_shape_base = &g_subj.preview_defaults;
-            else {
+            else
                 g_shape_base = &other;
-                return;
-            }
             if (g_subj.on && op == g_subj.ptr)  // the editor's copy: his look (if he wears one) is on it and at rest
                 g_subj.look_in = !g_ol_kick && (g_ol.who != who || !ol_busy());
             do_shape(op);
@@ -5471,9 +5482,9 @@ void VISE_CALL on_tick(void*, double dt)
             g_subj.look_in = true;  // the editor's copy: no look to wait for
         if (g_cfg.shape && !lucia_defaults(pptr) && on_copy)
             g_shape_base = &g_subj.preview_defaults;
-        if (g_cfg.shape && !g_shape_base->empty()) {
+        if (g_cfg.shape) {
             do_shape(pptr);
-            g_shape_hold = pptr;
+            g_shape_hold = !g_shape_base->empty() || !g_cc_over.empty() ? pptr : 0;
         }
         if (g_cfg.frame && g_cc_size > 0) {
             float o1 = 0, o2 = 0;
@@ -5535,10 +5546,10 @@ void VISE_CALL on_tick(void*, double dt)
     // The wardrobe owns the entire close, from waiting for the model through
     // confirmation on the played body. A successful request may take another
     // frame to appear. Never start a second dressing request in that interval.
-    const bool exact = !g_subj.on && !g_cc.open && wd_exact_live(who) &&
-                       !game_layers(who) && story_ok(who, g_wd_exact.items);
+    const bool exact = !g_subj.on && !g_cc.open && !g_game_cut && wd_exact_live(who) &&
+                       story_ok(who, g_wd_exact.items);
     if (exact) {
-        if (g_wd_keep.st == 1 || !g_wd_exact.puts || !wd_exact_same(now, g_wd_exact.items)) {
+        if (g_wd_keep.st == 1 || !g_wd_exact.confirmed || !wd_exact_same(now, g_wd_exact.items)) {
             g_next = g_now + 0.05;
             return;
         }

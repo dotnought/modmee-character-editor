@@ -51,6 +51,7 @@ double g_cc_save_at = 0;
 constexpr uint32_t PERSCHAR_JASON = 0x072B3FF4u;  // joaat32("player_jason")
 uint32_t g_full_edit = 0;  // session only: reselecting a donor also asks for their clothes again
 uint64_t g_full_model = 0;  // donor of the loaded character's full look
+uint32_t g_wd_preset_who = 0;  // explicit preset selection during the current editor visit
 uint32_t g_cc_who = 0;  // whose choices are loaded: every story character has their own file
 int g_cc_warmth = 0;
 int g_cc_skin = 0;      // skin tone: -100 lighter .. 100 darker, 0 as the game made them (skin.inc puts it on)
@@ -171,9 +172,10 @@ void cc_view_touched(UINT m = 0)
     g_tb_view_in.fetch_add(1, std::memory_order_relaxed);
     cc_any_input();
 }
-void cc_save_to(const std::filesystem::path& file, bool slot)
+bool cc_save_to(const std::filesystem::path& file, bool slot)
 {
-    const auto tmp = g_dir / L"modmee_character.tmp";
+    auto tmp = file;
+    tmp += L".tmp";
     if (FILE* f = _wfopen(tmp.c_str(), L"wb")) {
         fprintf(f, "# Modmee character creator: what you chose on F5. Delete this file to go back to the base look.\n");
         if (slot) {
@@ -206,21 +208,29 @@ void cc_save_to(const std::filesystem::path& file, bool slot)
                 fprintf(f, "fit %s %.1f\n", CF_CTLS[c].key, g_cf_v[c]);
         cm_write(f);  // the shape of worn pieces (clothmesh.inc)
         wd_write_both(f);
-        fclose(f);
-        MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING);
+        const bool complete = !ferror(f);
+        if (fclose(f) == 0 && complete && MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING))
+            return true;
+        DeleteFileW(tmp.c_str());
     }
+    logf("creator: could not save %ls", file.filename().c_str());
+    return false;
 }
 uint32_t g_character_revision[2]{};
 void cc_save()
 {
     su_wear_for_file(true);  // shop-ui (review): a piece only being tried on never goes into the file (autosave, reload, crash)
-    cc_save_to(cc_char_file(), false);
-    ++g_character_revision[g_cc_who == PERSCHAR_JASON ? 1 : 0];
+    const bool saved = cc_save_to(cc_char_file(), false);
     su_wear_for_file(false);
-    g_cc_dirty = false;
+    if (saved) ++g_character_revision[g_cc_who == PERSCHAR_JASON ? 1 : 0];
+    else g_cc_save_at = g_now + 5.0;
+    g_cc_dirty = !saved;
 }
-void cc_load_from(const std::filesystem::path& file, std::string* look)
+bool cc_load_from(const std::filesystem::path& file, std::string* look)
 {
+    FILE* f = _wfopen(file.c_str(), L"rb");
+    if (!f && look)
+        return false;
     g_wear = {};
     g_wear_alt = {};
     g_full_model = 0;
@@ -243,7 +253,7 @@ void cc_load_from(const std::filesystem::path& file, std::string* look)
     g_cf_dirty = true;
     g_jg_dirty = true;
     g_cm_v.clear();
-    if (FILE* f = _wfopen(file.c_str(), L"rb")) {
+    if (f) {
         char line[2400];
         while (fgets(line, sizeof line, f)) {
             unsigned id = 0;
@@ -292,6 +302,7 @@ void cc_load_from(const std::filesystem::path& file, std::string* look)
              file.filename().c_str());
     } else
         logf("creator: no %ls yet - this character starts with the game's own look", file.filename().c_str());
+    return true;
 }
 void cc_load()
 {
@@ -2489,10 +2500,16 @@ CcSnap cc_snap_base()  // nothing changed: the base look
     s.cf.assign(CF_N, 0.f);
     return s;
 }
+void wd_restore_omitted(WearSet& next, const WearSet& previous)
+{
+    for (const auto& [kind, items] : previous.was)
+        if (previous.has(kind) && !next.has(kind))
+            next.was.try_emplace(kind, items);
+}
 void cc_snap_put(const CcSnap& s, bool save)
 {
     if (save && g_cfg.f5_session_yield) {  // reset / undo / redo, never temporary Compare
-        if (auto* controls = f5_controls(sk_model_of(player_ptr())))
+        if (auto* controls = f5_controls(player_ptr()))
             for (const auto& [id, value] : g_cc_over)
                 if (!s.over.count(id))
                     controls->manual.erase(id);
@@ -2520,8 +2537,12 @@ void cc_snap_put(const CcSnap& s, bool save)
         g_full_edit = s.full_edit;
     }
     if (s.entire && s.wowner == g_cc_who && !orig_pe_on()) {
-        g_wear = g_wear_cross ? s.other_set : s.native_set;
-        g_wear_alt = g_wear_cross ? s.native_set : s.other_set;
+        WearSet next = g_wear_cross ? s.other_set : s.native_set;
+        WearSet alt = g_wear_cross ? s.native_set : s.other_set;
+        wd_restore_omitted(next, g_wear);
+        wd_restore_omitted(alt, g_wear_alt);
+        g_wear = std::move(next);
+        g_wear_alt = std::move(alt);
         ++g_wd_gen;
         g_cc_head = s.saved_head;
         if (s.wowner == PERSCHAR_LUCIA && s.look != cc_look_now())
@@ -2535,6 +2556,8 @@ void cc_snap_put(const CcSnap& s, bool save)
         logf("look: freckles and moles off now on zones %d (undo / redo; 1 face, 2 upper body, 4 legs)", g_cc_marks);
         ol_marks_again(marks_was ^ g_cc_marks);
     }
+    if (s.entire && s.wowner == g_cc_who && !orig_pe_on())
+        g_wd_preset_who = g_cc_who;
     g_cc_retry_all = true;
     if (save)
         cc_touch();
@@ -3053,8 +3076,6 @@ void cc_slots_scan()
         g_cc_slots.push_back(s);
     }
 }
-void cc_save_to(const std::filesystem::path& file, bool slot);
-void cc_load_from(const std::filesystem::path& file, std::string* look);
 void cc_start_name(int n)
 {
     for (const auto& s : g_cc_slots)
@@ -3076,31 +3097,45 @@ void cc_slot_new()
         g_cc_note = "All 40 places are taken: remove one first (select it, press Delete).";
         return;
     }
-    cc_save_to(cc_slot_file(n), true);
-    cc_slots_scan();
-    if (std::none_of(g_cc_slots.begin(),g_cc_slots.end(),[n](const CcSlot& s){return s.n==n;})) {
+    if (!cc_save_to(cc_slot_file(n), true)) {
         g_cc_note = "Could not save this character.";
         return;
     }
+    cc_slots_scan();
     g_cc_note = "Saved as character " + std::to_string(n) + ". Use Rename in Saved characters to name it.";
     if (g_cc.page == P_SAVED) cc_start_name(n);
     logf("creator: saved as character %d (%ls)", n, cc_slot_file(n).filename().c_str());
     tb_after_slot_save(n);  // ui2: its portrait
 }
+void wd_changed(const std::string& note);
 void cc_slot_load(int n)
 {
     std::error_code ec;
     if (!std::filesystem::exists(cc_slot_file(n), ec))
         return;
+    cc_cmp(false);
+    su_prev_back("a saved character was selected");
     lc_cancel();
-    cc_mark(-1);
+    g_cc_undo_key = 0;  // each preset can be undone, even during rapid selections
+    if (cc_mark(-1))
+        full_snapshot(g_cc_undo.back());
     std::string look;
-    cc_load_from(cc_slot_file(n), &look);
-    if (auto* controls = f5_controls(sk_model_of(player_ptr())))
-        controls->manual.clear();  // choosing a different slot ends the old manual overrides
+    const int marks_was = g_cc_marks;
+    if (!cc_load_from(cc_slot_file(n), &look)) {
+        g_cc_note = "Could not load this character.";
+        return;
+    }
+    const auto& previous = g_cc_undo.back();
+    wd_restore_omitted(g_wear, previous.native_set);
+    wd_restore_omitted(g_wear_alt, previous.other_set);
+    orig_cancel(g_cc_who);
+    if (g_story_manual == g_cc_who) g_story_manual = 0;
+    if (auto* controls = f5_controls(player_ptr()))
+        controls->manual.clear();
+    if (g_subj.on && g_subj.real_who == g_cc_who)
+        if (auto* controls = f5_controls(real_player_ptr())) controls->manual.clear();
     g_cc_retry_all = true;
-    cc_touch();
-    g_cc_note = "Character " + std::to_string(n) + " is on.";
+    if (marks_was != g_cc_marks) ol_marks_again(marks_was ^ g_cc_marks);
     // the person the character sits on: asked for when it is not the one worn now
     std::string head;
     if (const auto tab = look.find('\t'); tab != std::string::npos) {
@@ -3124,7 +3159,8 @@ void cc_slot_load(int n)
         for (const auto& p : g_people)
             if (!head.empty() && p.first == head)
                 hm = vise::game::model_hash64(head.c_str());
-    if (want != -3 && want != now && !(cc_other() && g_cc_who != PERSCHAR_JASON)) {
+    const bool changing = cc_other() ? ol_busy() : g_bc_want.load() != -1;
+    if (want != -3 && (want != now || changing) && !(cc_other() && g_cc_who != PERSCHAR_JASON)) {
         if (!cc_other())
             g_bc_head_next = hm;
         cc_pick_person(want);
@@ -3133,6 +3169,10 @@ void cc_slot_load(int n)
         snprintf(b, sizeof b, "%016llx", (unsigned long long)hm);
         ini_set("head_model", hm ? b : "0");
     }
+    wd_sex_sync();
+    g_wd_preset_who = g_cc_who;
+    wd_changed("Character " + std::to_string(n) + " is on.");
+    g_next = g_now;
     logf("creator: character %d put on (look '%s')", n, look.c_str());
 }
 void cc_slot_del(int n)
@@ -4673,16 +4713,23 @@ void wself_snapshot(uint32_t who, uintptr_t doll, vise::NativeHandle dh, bool to
     if (own_body) {
         body = read_body(doll);
         if (body.size() < 20)
-            return;
+            own_body = false;
         // The body as it is read must be the one that is held on it: a control the game has put back to its own value
         // since the last shape pass (a change of clothes does that) is not the character's - nothing of this body is
         // taken then; the next reading, or the record kept before, stands.
-        if (g_subj.on && doll == g_subj.ptr)
+        if (own_body && g_subj.on && doll == g_subj.ptr)
             for (const auto& [id, v] : g_subj.held) {
                 if (std::find(g_subj.let.begin(), g_subj.let.end(), id) != g_subj.let.end())
                     continue;
                 const auto it = std::find_if(body.begin(), body.end(), [&](const auto& p) { return p.first == id; });
-                if (it != body.end() && std::fabs(it->second - v) > 2e-3f) {
+                if (it == body.end()) {
+                    if (g_cc_over.count(id)) {
+                        own_body = false;
+                        break;
+                    }
+                    continue;
+                }
+                if (std::fabs(it->second - v) > 2e-3f) {
                     static double said = -1e9;
                     if (g_now - said > 5.0) {
                         said = g_now;
@@ -4785,6 +4832,7 @@ const char* gt_why_not(uint32_t who, bool activity);
 const char* bs_unsafe(vise::NativeHandle me, bool start);
 bool bs_same(vise::NativeHandle a, vise::NativeHandle b);
 bool wself_standin(uintptr_t p, vise::NativeHandle h);
+bool world_body_activity(uint32_t who);
 // The editor mirror can only complete a native story body in free roam.
 // Re-check the live pool and handle even after the outfit request has loaded.
 bool wself_safe(uintptr_t player, uintptr_t p, vise::NativeHandle h)
@@ -4863,6 +4911,7 @@ void wself_tick()
     if (g_now < next)
         return;
     next = g_now + 0.25;
+    g_wself_peds.clear();
     const uint32_t real = g_subj.on ? g_subj.real_who : g_who_played;
     if (!g_subj.on && (!who_fresh() || shower_active(real))) return;
     if (real != PERSCHAR_LUCIA && real != PERSCHAR_JASON)
@@ -4895,7 +4944,7 @@ void wself_tick()
         uint32_t load = 0;
         int last_cut = -1;
         uint64_t last_event = 0;
-        double sample_at = 0;
+        double sample_at = 0, seen_at = 0;
     };
     static std::unordered_map<uintptr_t, Seen> seen;
     if (seen.size() > 64) {
@@ -4904,7 +4953,6 @@ void wself_tick()
                 coll_release(s.pending);
         seen.clear();
     }
-    g_wself_peds.clear();
     // Use each protagonist's original scale even if a switch leaves the
     // previous player's scale in the live matrix for a frame.
     float stand = 0;
@@ -4977,7 +5025,29 @@ void wself_tick()
             }
             if (m!=models.front()) continue;  // player_lucia already has a separate dressing path
             g_wself_peds.insert(p);
-            if (companion_tick(other,p,h,cut) || w.ctl.empty()) {
+            sn.seen_at = g_now;
+            const bool companion = companion_tick(other,p,h,cut);
+            // A native outfit change on the off-duty Jason can reset his
+            // sliders. Restore his explicit choices only on his settled
+            // body, leaving its native clothes and activity state intact.
+            if (other == PERSCHAR_JASON && actors.size() == 1 && !cut && !g_cc.open &&
+                !g_subj.on && !g_bs_on && !g_pe.on && g_cfg.shape && g_shape_ok &&
+                !g_hl_transition && !story_saving() && (companion || sn.dress.native || observed)) {
+                const auto& over = saved_body_controls(true);
+                if (edge) sn.hold = {};
+                if (!over.empty() && !edge && (!sn.sample_at || g_now >= sn.sample_at) &&
+                    gt_who_of(p) == other && !wself_standin(p,h) && !world_body_activity(other)) {
+                    const auto worn = capture(h);
+                    if (story_body::own(other,story_body::inspect(worn)) || (companion && wself_selected(other,worn))) {
+                        if (const auto st = store_of(p))
+                            for (const auto& d : dofs_of(st))
+                                if (const auto it = over.find(d.id); it != over.end())
+                                    ctl_put(sn.hold, st, d.id, it->second, d.has, d.value, true, 8, 3.0,
+                                            "world copy", p, CC_DOLL_JASON);
+                    }
+                }
+            }
+            if (companion || w.ctl.empty()) {
                 sn.gap={};
                 if (coll_valid(sn.pending)) coll_release(sn.pending);
                 sn.pending = 0xffffffff;
@@ -5126,12 +5196,16 @@ void wself_tick()
             }
         }
     // A missing or excluded actor cannot resume a pending completion.
-    for (auto& [ptr,s]:seen) {
-        if (!s.gap.event || s.gap.last==g_now) continue;
-        if (coll_valid(s.pending)) coll_release(s.pending);
-        s.pending=0xffffffff;
-        s.gap={};
-        s.baseline.clear();
+    for (auto it = seen.begin(); it != seen.end();) {
+        auto& s = it->second;
+        if (s.seen_at != g_now && coll_valid(s.pending)) {
+            coll_release(s.pending);
+            s.pending = 0xffffffff;
+            s.gap = {};
+            s.baseline.clear();
+        }
+        if (g_now - s.seen_at > 5.0) it = seen.erase(it);
+        else ++it;
     }
 }
 // (game4 12-11) The face shape on the other bodies of the main characters (sculpt.inc FsXtra): a cutscene's or a shop's
@@ -5627,8 +5701,8 @@ std::map<int,std::vector<Item>> wardrobe_clothes()
 }
 bool wardrobe_edited(uint32_t who)
 {
-    return g_game_open_who==who && g_cc_who==who &&
-           (full_look_edited() || g_game_open_clothes!=wardrobe_clothes());
+    return g_cc_who == who && (g_wd_preset_who == who ||
+           (g_game_open_who == who && (full_look_edited() || g_game_open_clothes != wardrobe_clothes())));
 }
 bool g_wd_changed_in_subj = false;  // the wardrobe changed while the editor worked on the played character's copy
 double g_wd_keep_kick = 0;          // when the editor closed with a changed set: the played character gets it at once
@@ -5701,11 +5775,7 @@ bool npc_pick()
     return true;
 }
 int g_cc_vis_test = -1;
-// him (as before); 0 = only SET_ENTITY_VISIBLE. That second call is not a visibility call (test 12-09 22:09: (0,0) left
-// him visible; the game's table names it _ENSURE_ENTITY_IS_HIGH_PRIORITY).
 bool g_story_editor_hide = false;  // the editor still owns a hide on the player
-int g_cc_hide_mode = 0;  // off since 12-09 22:33: hiding is SET_ENTITY_VISIBLE alone
-double g_show_until = -1;  // until then every show call goes onto the played character, ten times a second
 // Copies of ours the editor no longer holds (deleted but still in the world, or left by an earlier load of the mod).
 // A ped of ours can only be deleted from inside the game script that made it; while a copy of the played character
 // stands in the world the game keeps him hidden (log 12-09 22:15: the show calls did nothing while one stood there).
@@ -5977,35 +6047,60 @@ bool vis_take(uintptr_t part, int list, uint32_t id, uint32_t reason)
         return false;
     }
 }
-// Writes the game's hides on the played character to the log and takes back every script hide (list 3) - only while
-// the editor is closed and no cutscene plays. Returns how many were taken back (-1: the list cannot be read).
-int cc_vis_untangle(const char* why, bool take = true)
+// A script visibility request belongs to the entity that received it.
+void cc_player_hide(bool want, bool unloading = false)
 {
+    static vise::NativeHandle hidden{};
+    static uintptr_t actor = 0, program = 0;
+    static uint32_t key = 0;
+    static int release_tries = 0;
+    static double again = 0, release_at = -1;
     const auto me = real_player_ped();
-    const uintptr_t part = vis_part(real_player_ptr());
-    if (!part || !me.valid()) {
-        logf("stand-in: the game's list of hides on him cannot be read (%s)", why);
-        return -1;
+    const auto ptr = real_player_ptr();
+    const auto here = cur_script_key();
+    const bool same = hidden.valid() && hidden.lo == me.lo && hidden.hi == me.hi && ptr == actor;
+    const bool owner = hidden.valid() && here == key && (key || in_owner_script(program));
+    if (hidden.valid() && (!want || !same)) {
+        if (!exists(hidden)) {
+            hidden = {};
+        } else if (owner) {
+            ent_call(0x37B27ED0E86B4B03ULL, hidden, 1);
+            hidden = {};
+        } else {
+            if (release_at < 0) release_at = g_now + 3.0;
+            if (key && (unloading || (release_tries < 3 && g_now >= release_at))) {
+                ++release_tries;
+                release_at = g_now + 1.0;
+                const auto h = entity_guid(actor);
+                if (h.lo == hidden.lo && h.hi == hidden.hi)
+                    if (const auto part = vis_part(actor); part && vis_take(part, 3, key, VIS_REASON_SCRIPT))
+                        hidden = {};
+            }
+        }
+        if (!hidden.valid())
+            logf("stand-in: released the visibility request for the actor hidden by the editor");
+    } else {
+        release_at = -1;
+        release_tries = 0;
     }
-    const auto es = vis_entries(part, 0, 5);
-    std::string l;
-    for (const auto& e : es) {
-        char b[64];
-        snprintf(b, sizeof b, " [list %d: script %u, reason %08x]", e.list, e.id, e.reason);
-        l += b;
+    if (want && ptr && me.valid() && (!hidden.valid() || (same && owner)) &&
+        g_now >= again && (!g_doll.owner || in_owner_script(g_doll.owner)) && exists(me)) {
+        if (!hidden.valid()) {
+            int slot = -1;
+            const auto prog = current_program(slot);
+            if (here || prog) {
+                hidden = me, actor = ptr, key = here, program = prog;
+                release_at = -1;
+                release_tries = 0;
+                logf("stand-in: the played character is hidden while the editor is open (script id %u)", key);
+            }
+        }
+        if (hidden.valid()) {
+            ent_call(0x37B27ED0E86B4B03ULL, hidden, 0);
+            again = g_now + 0.5;
+        }
     }
-    vise::NativeCall cs{};
-    const bool cut = call(0x5729033625EDA6F2ULL, cs) && cs.return_bool();  // _IS_CUTSCENE_PLAYING
-    const int b1 = cc_q(0x805BFB3500369134ULL, me), b2 = cc_q(0x1880CDE50DEC38DBULL, me);
-    int n = 0;
-    if (take && !g_cc.open && !cut)
-        for (const auto& e : es)
-            if (e.list == 3 && e.reason == VIS_REASON_SCRIPT && vis_take(part, 3, e.id, e.reason))
-                ++n;
-    logf("stand-in: the game's hides on him (%s):%s - %d script hides taken back%s; visible %d -> %d, by scripts %d -> %d", why,
-         l.empty() ? " none" : l.c_str(), n, !take ? " (only read)" : g_cc.open ? " (the editor is open: none)" : cut ? " (a cutscene plays: none)" : "", b1,
-         cc_q(0x805BFB3500369134ULL, me), b2, cc_q(0x1880CDE50DEC38DBULL, me));
-    return n;
+    g_story_editor_hide = hidden.valid() && hidden.lo == me.lo && hidden.hi == me.hi && actor == ptr;
 }
 // SMOOTH (a), owner 12-11 13:55 - the close hold (ch_*, further down, after the wardrobe)
 bool ch_hold();
@@ -6070,143 +6165,12 @@ void cc_unfreeze_tick()
 void cc_doll_tick()
 {
     CcDoll& d = g_doll;
-    static bool hid = false;
     ch_tick();
     cc_unfreeze_tick();
-    {  // the played character is not in the picture while the editor shows the copy in his place
-        static double again = 0, need_until = 0, need_from = 0, ask_at = 0;
-        if (g_show_until < 0)  // after a start: shown for certain (a load while he was hidden must not leave him so)
-            g_show_until = g_now + 4.0, need_until = g_now + 60.0, need_from = g_now;
-        // (also while a copy is being made again for another look - hinted: the played one stays out of the picture in between)
-        // SMOOTH: ... and after the close for as long as the close hold says (ch_hold: what the close puts on him is not
-        // on yet) - only the hide that already stands is kept, none is filed for it
-        const bool want_hide = (g_cc.open && d.up == 0 && ((d.st == CcDoll::On && (g_subj.on || g_pe.on)) || (d.hinted && d.want && d.st != CcDoll::On))) ||
-                               (ch_hold() && hid && !g_cc.open);
-        if (want_hide != hid && !want_hide)
-            g_show_until = g_now + 3.0, need_until = g_now + 60.0, need_from = g_now;
-        // ... and until the game says he is drawn again (up to a minute): while a copy of him still stands in the world
-        // the game keeps him hidden, and show calls that stopped after 3 s left him hidden for good once it was gone
-        // (log 12-09 21:52 and 22:15).
-        if (!want_hide && need_until > 0 && g_now >= ask_at) {
-            ask_at = g_now + 0.25;
-            const auto me = real_player_ped();
-            if (me.valid() && exists(me)) {
-                const int vis = cc_q(0x805BFB3500369134ULL, me), vs = cc_q(0x1880CDE50DEC38DBULL, me);  // IS_ENTITY_VISIBLE, _TO_SCRIPT
-                if (vis == 1 && vs == 1) {
-                    if (g_now - need_from > 3.5)
-                        logf("stand-in: the played character is drawn again %.1f s after the editor let him go", g_now - need_from);
-                    need_until = 0;
-                } else if (g_now >= need_until) {
-                    logf("stand-in: the played character is still not drawn a minute after the editor let him go (visible %d, by scripts %d) - 'dbg who' lists what is in the world",
-                         vis, vs);
-                    need_until = 0;
-                } else if (g_now >= g_show_until)
-                    g_show_until = g_now + 0.5;  // still hidden: the show calls go on
-            }
-        }
-        // The game keeps a person's hide as one request per asking script and a show only takes back the request of
-        // the script that shows (see cur_script_key). The editor used to hide him from whichever script ran its tick
-        // and show him from others, so a hide left under a script that seldom runs the mod kept him unseen for
-        // seconds to minutes after F5 (log 12-08: up to 170 s). Now his hide is filed from one script only - the
-        // copy's own, which runs the mod about 40 times a second - and taken back from that same script.
-        static bool filed = false;      // a hide of ours stands in the game's list
-        static uint32_t key = 0;        // the script id it stands under
-        static uintptr_t key_prog = 0;  // that script's program (for the log)
-        static double unfile_from = -1;
-        static bool wait_said = false;
-        const uint32_t here = cur_script_key();
-        if (want_hide) {
-            unfile_from = -1;
-            const bool from_here = d.owner ? in_owner_script(d.owner) : true;
-            if (from_here && (!filed || (here == key && (key != 0 || in_owner_script(key_prog)))) && g_now >= again) {
-                const auto me = real_player_ped();
-                if (me.valid() && exists(me)) {
-                    again = g_now + 0.5;  // said again now and then from the same script: the same request, nothing added
-                    if (g_cc_hide_mode)
-                        ent_call(nat::SET_ENTITY_VISIBLE_REAL, me, 0, 0);
-                    ent_call(0x37B27ED0E86B4B03ULL, me, 0);
-                    if (!filed) {
-                        int slot = -1;
-                        key_prog = current_program(slot);
-                        filed = true, key = here;
-                        logf("stand-in: the played character is hidden while the editor is open (filed under game script %p, script id %u; the copy's script %p; tls slot %d)",
-                             reinterpret_cast<void*>(key_prog), key, reinterpret_cast<void*>(d.owner), g_tls_slot);
-                    }
-                }
-            }
-        } else if (filed) {
-            if (unfile_from < 0)
-                unfile_from = g_now, wait_said = false;
-            // the script that filed the hide takes it back (with no script id to go by: the same game script)
-            if (here == key && (key != 0 || in_owner_script(key_prog))) {
-                const auto me = real_player_ped();
-                if (me.valid() && exists(me)) {
-                    ent_call(0x37B27ED0E86B4B03ULL, me, 1);
-                    if (g_cc_hide_mode)
-                        ent_call(nat::SET_ENTITY_VISIBLE_REAL, me, 1, 1);
-                    vise::NativeCall nr{};
-                    nr.push_handle(me);
-                    call(0xB88626548BB4610BULL, nr);  // RESET_ENTITY_ALPHA
-                    filed = false;
-                    need_until = g_now + 60.0, need_from = unfile_from;  // still unseen after this: every script shows him (below)
-                    logf("stand-in: the played character is shown again from the script that hid him (game script %p, script id %u, %.2f s after the editor let him go)",
-                         reinterpret_cast<void*>(key_prog), key, g_now - unfile_from);
-                }
-            } else if (!wait_said && g_now - unfile_from > 3.0) {
-                // that script has stopped running the mod: his hide is taken back with the game's own routine instead
-                wait_said = true;
-                logf("stand-in: the script that hid him (game script %p, script id %u) has not run the mod for 3 s - taken back from the game's list",
-                     reinterpret_cast<void*>(key_prog), key);
-                cc_vis_untangle("the script that hid him stopped running the mod");
-                filed = false;
-                need_until = g_now + 60.0, need_from = unfile_from;
-            }
-        }
-        // Shown from every script the mod runs in (as before): after a start (a hide left by an older build, filed
-        // under any script), for 3 s after the editor lets him go, and for as long as he is still unseen after that.
-        const bool showing = !want_hide && !filed && g_now < g_show_until;
-        if (showing && g_now >= again) {
-            const auto me = real_player_ped();
-            if (me.valid() && exists(me)) {
-                again = g_now + 0.1;
-                ent_call(0x37B27ED0E86B4B03ULL, me, 1);
-                vise::NativeCall nr{};
-                nr.push_handle(me);
-                call(0xB88626548BB4610BULL, nr);  // RESET_ENTITY_ALPHA
-                vise::NativeCall na{};
-                na.push_handle(me);
-                na.push_i32(255);
-                na.push_bool(false);
-                call(0xE2618458F20896D4ULL, na);  // SET_ENTITY_ALPHA
-            }
-        }
-        g_story_editor_hide = hid = filed;
-        {  // Still unseen 3 s after the editor let him go (or after a start) with no hide of ours standing: the game's
-           // list holds hides of scripts that no longer run the mod - taken back with the game's own routine, once.
-            static double untangled = -1;
-            if (!want_hide && !filed && need_until > 0 && g_now - need_from > 3.0 && untangled != need_from && !g_cc.open) {
-                untangled = need_from;
-                const auto me = real_player_ped();
-                if (me.valid() && exists(me) && cc_q(0x805BFB3500369134ULL, me) != 1)
-                    cc_vis_untangle("still unseen 3 s after the editor let him go or the mod started");
-            }
-            // ... and 6 s after the played character changed (a switch: the game's own switch fade is over by then and
-            // nothing is shown before that, so the fade is left alone): a hide left on that body comes off then.
-            static uint32_t who_seen = 0;
-            static double switch_check = -1;
-            if (g_who_played != who_seen) {
-                if (who_seen != 0)
-                    switch_check = g_now + 6.0;
-                who_seen = g_who_played;
-            }
-            if (switch_check > 0 && g_now >= switch_check && !g_cc.open) {
-                switch_check = -1;
-                const auto me = real_player_ped();
-                if (me.valid() && exists(me) && cc_q(0x805BFB3500369134ULL, me) != 1)
-                    cc_vis_untangle("still unseen 6 s after the played character changed");
-            }
-        }
-    }
+    const bool want_hide = (g_cc.open && d.up == 0 &&
+        ((d.st == CcDoll::On && (g_subj.on || g_pe.on)) || (d.hinted && d.want && d.st != CcDoll::On))) ||
+        (ch_hold() && g_story_editor_hide && !g_cc.open);
+    cc_player_hide(want_hide && unfz_same(real_player_ped(), g_unfz_h));
     if (d.st == CcDoll::Off) {
         if (!d.want || !g_cc.open)
             return;
@@ -6442,6 +6406,7 @@ void cc_doll_tick()
                 cc_save();  // the played character's choices, to their own file
             const uint32_t real = g_subj.real_who ? g_subj.real_who : g_who_played;
             g_subj = Subj{};
+            g_f5_preview = {};
             g_subj.preview_defaults = std::move(preview);
             g_subj.on = true, g_subj.tick = true, g_subj.ptr = d.ptr, g_subj.owner = d.owner, g_subj.h = d.h, g_subj.who = d.who, g_subj.real_who = real, g_subj.seen = g_now;
             g_subj.since = g_now;
@@ -6645,8 +6610,11 @@ void cc_doll_tick()
                         g_ol_back_real = true;  // his own look: the person's look comes off him too (or his own goes on again)
                     g_ol_own_asked = false;
                 }
-                if (!relook && !gone && g_subj.who == real && g_cc_who == real && g_wd_changed_in_subj &&
-                    g_game_open_who == real && (g_game_open_set != g_wear.kinds || g_game_open_fit != wd_hair_fitted() || full_look_edited())) {
+                const bool closing_own = !relook && !g_cc.open && g_subj.who == real && g_cc_who == real &&
+                                         played_character() == real && story_model(real, real_player_ptr());
+                if (closing_own && (g_wd_preset_who == real ||
+                    (g_wd_changed_in_subj && g_game_open_who == real &&
+                     (g_game_open_set != g_wear.kinds || g_game_open_fit != wd_hair_fitted() || full_look_edited())))) {
                     // a changed set goes on the played one at once (12-09: it took ~30 s, until something else changed him)
                     commit_outfit(real);
                     g_wd_keep_kick = g_now;
@@ -6657,11 +6625,17 @@ void cc_doll_tick()
                 // Note 7i (12-11, the owner: "the menu isn't accurate to what you end up getting"): the played Lucia gets
                 // the very pieces her copy wears at the close - the list read off the copy now, in one write
                 // (wd_keep_tick), and the dress gate gives that list for the game's re-dress that follows (gt_body).
-                if (!relook && !gone && !g_cc.open && d.ptr && real == PERSCHAR_LUCIA && g_subj.who == real && g_cc_who == real &&
-                    !g_subj.cross && !g_pe.on && !game_layers(real) && !full_pending(real) && !shower_active(real))
-                    wd_exact_note(real, d.crossed ? std::vector<Item>{} : wd_close_list(d));
-                if (!relook)  // (made again for another look: what was picked and changed still counts at the close)
+                if (closing_own && !gone && d.ptr && !d.mir && !d.veiled && !d.crossed &&
+                    real == PERSCHAR_LUCIA && !g_subj.cross && !g_pe.on &&
+                    !game_layers(real) && !full_pending(real) && !shower_active(real))
+                    wd_exact_note(real, wd_close_list(d));
+                if (!relook) {  // a rebuilt copy continues the same editor visit
                     g_wd_changed_in_subj = false, g_ol_picked_in_subj = false;
+                    g_wd_preset_who = 0;
+                }
+                g_shape_hold = 0;
+                g_cc_retry_all = true;
+                g_fs_dirty = g_cf_dirty = g_jg_dirty = true;
                 g_subj = Subj{};
                 g_subj.real_who = real;
                 g_next = g_now;
@@ -7033,7 +7007,8 @@ void cc_orphan_tick()
                 for (const auto& [p, g] : peds_of_model(it->model, me)) {
                     if (p != it->ptr || same_h(g_doll.h, g) || same_h(g_ol.src, g) || same_h(g_mped, g) || same_h(g_tw_h, g))
                         continue;
-                    if (cc_q(0xA848BFF0F7C2B682ULL, g) == 1 && cc_q(0x0D0FFA028A20618CULL, g) == 0) {  // frozen, cannot be hurt: ours
+                    if (it->owner && in_owner_script(it->owner) && cc_q(0x341ECCCD9DD4E67FULL, g) == 1 &&
+                        cc_q(0xA848BFF0F7C2B682ULL, g) == 1 && cc_q(0x0D0FFA028A20618CULL, g) == 0) {
                         stands = true;
                         ++still;
                         cc_orphan_add(g, it->owner, it->model, 0.0, true, p);
@@ -7059,13 +7034,14 @@ void cc_orphan_tick()
             ++i;
             continue;
         }
-        if (!exists(o.h) && o.ptr && o.model) {
+        if (!exists(o.h) && o.ptr && o.model && o.owner && in_owner_script(o.owner)) {
             // the old handle does not answer: the copy may still stand at its place in the ped pool (note 7h, 12-11)
             const vise::NativeHandle me = real_player_ped();
             for (const auto& [p, g] : peds_of_model(o.model, me)) {
-                if (p != o.ptr || same_h(g_doll.h, g) || same_h(g_ol.src, g) || same_h(g_mped, g) || same_h(g_tw_h, g) || p == cc_doll_ptr())
+                if (p != o.ptr || p == real_player_ptr() || same_h(g_doll.h, g) || same_h(g_ol.src, g) || same_h(g_mped, g) || same_h(g_tw_h, g) || p == cc_doll_ptr())
                     continue;
-                if (cc_q(0xA848BFF0F7C2B682ULL, g) == 1 && cc_q(0x0D0FFA028A20618CULL, g) == 0) {  // frozen, cannot be hurt: ours
+                if (cc_q(0x341ECCCD9DD4E67FULL, g) == 1 &&
+                    cc_q(0xA848BFF0F7C2B682ULL, g) == 1 && cc_q(0x0D0FFA028A20618CULL, g) == 0) {
                     logf("stand-in: copy %llx:%llx no longer answers to its old handle, but stands at its place %p - looked at as %llx:%llx",
                          static_cast<unsigned long long>(o.h.lo), static_cast<unsigned long long>(o.h.hi), reinterpret_cast<void*>(p),
                          static_cast<unsigned long long>(g.lo), static_cast<unsigned long long>(g.hi));
@@ -7075,11 +7051,9 @@ void cc_orphan_tick()
             }
         }
         const unsigned long long lo = o.h.lo, hi = o.h.hi;
-        if (!exists(o.h) || (o.model && entity_model(o.h) != o.model)) {
+        if (!exists(o.h) || same_h(o.h, real_player_ped()) || (o.model && entity_model(o.h) != o.model)) {
             if (o.said || o.tries)
                 logf("stand-in: copy %llx:%llx is out of the world now", lo, hi);
-            if (o.said || o.tries || !o.check)
-                g_show_until = (std::max)(g_show_until, g_now + 3.0);  // the played character is shown again now that it is gone
             g_cc_orphans.erase(g_cc_orphans.begin() + static_cast<std::ptrdiff_t>(i));
             changed = true;
             continue;
@@ -7104,7 +7078,6 @@ void cc_orphan_tick()
             delete_ped(h);
             ++o.tries;
             logf("stand-in: copy %llx:%llx deleted from inside its game script (try %d); still there %d", lo, hi, o.tries, exists(o.h) ? 1 : 0);
-            g_show_until = (std::max)(g_show_until, g_now + 3.0);
             if (o.tries >= 8 && exists(o.h)) {
                 logf("stand-in: copy %llx:%llx stays in the world after 8 deletes - it stays hidden", lo, hi);
                 g_cc_orphans.erase(g_cc_orphans.begin() + static_cast<std::ptrdiff_t>(i));
@@ -10371,6 +10344,7 @@ void cc_toggle()
         ch_begin();  // SMOOTH: the close hold starts with the copy still standing
     }
     if (!g_cc.open) {
+        g_wd_preset_who = 0;
         g_game_open_who=g_cc_who;
         g_game_open_clothes=wardrobe_clothes();
         g_game_open_set=g_wear.kinds;
@@ -11252,14 +11226,14 @@ void pool_each(uint32_t rva, F&& f)
         if ((st[i] & raw.mask) == raw.mask)
             f(raw.storage + i * raw.stride);
 }
-void cc_gone_tick()
+void cc_gone_tick(bool unloading = false)
 {
     const CcDoll& d = g_doll;
     static double next = 0, let_go = -1, said_at = -1e9;
     static size_t said_people = 0, said_cars = 0;
     // kept hidden for as long as the editor is open (also while the copy changes, so nobody flickers back for a
     // moment); newcomers are looked for while the copy stands
-    const bool keep = g_cc_gone_on && g_cc.open;
+    const bool keep = g_cc_gone_on && g_cc.open && !unloading;
     const bool scan = keep && d.st == CcDoll::On && d.h.valid();
     int slot = -1;
     const uintptr_t prog = current_program(slot);
@@ -11270,8 +11244,9 @@ void cc_gone_tick()
         }
         if (let_go < 0)
             let_go = g_now;
-        const bool same = prog && prog == g_cc_gone_prog;
-        if (!same && g_now - let_go < 3.0)
+        const bool same = prog && prog == g_cc_gone_prog &&
+                          cur_script_key() == g_cc_gone_key;
+        if (!unloading && !same && g_now - let_go < 3.0)
             return;  // shown from the script they were hidden from: a tick or two
         size_t n = 0, listed = 0, gone = 0;
         for (const auto& g : g_cc_gone) {
@@ -11288,7 +11263,7 @@ void cc_gone_tick()
                 continue;
             }
             const auto pg = entity_guid(g.p);  // still the same person in that place of the pool
-            if (pg.lo == g.h.lo && pg.hi == g.h.hi)
+            if (g_cc_gone_key && pg.lo == g.h.lo && pg.hi == g.h.hi)
                 if (const uintptr_t part = vis_part(g.p); part && vis_take(part, 3, g_cc_gone_key, VIS_REASON_SCRIPT))
                     ++listed;
         }
@@ -11300,7 +11275,8 @@ void cc_gone_tick()
         return;
     }
     let_go = -1;
-    if (!scan || g_now < next || !in_owner_script(d.owner) || (!g_cc_gone.empty() && prog != g_cc_gone_prog))
+    if (!scan || g_now < next || !in_owner_script(d.owner) ||
+        (!g_cc_gone.empty() && (prog != g_cc_gone_prog || cur_script_key() != g_cc_gone_key)))
         return;  // only ever from one script
     next = g_now + 0.5;  // newcomers too
     const vise::Vec3 at = coords_of(d.h);
@@ -11439,7 +11415,9 @@ void cc_who_sync()
         g_cc_redo.clear();
         g_cc_slots_at = -1e9;
         g_cc_who = g_who_played;
+        g_wd_preset_who = 0;
         cc_load();
+        g_cc_dirty = false;
         cc_ctl_load();
         g_cc_retry_all = true;
         g_cc_note = "Another character: this one has their own settings.";
@@ -11518,7 +11496,7 @@ void ch_left(const CcDoll& d, bool relook, bool gone)  // the copy leaves (cc_do
                        : g_own_back_real || coll_valid(g_pending)           ? "her look is on its way"
                        : orig_due_for(g.who)                                ? "the original outfit goes on"
                        : g_wd_keep_kick > 0 && g_wd_keep_kick >= g.t0       ? "the changed set goes on"
-                       : exact && g_wd_exact.puts == 0 && !wd_same(capture(me), g.copy) ? "the copy's own pieces go on"
+                       : exact && !g_wd_exact.confirmed && !wd_exact_same(capture(me), g.copy) ? "the copy's own pieces go on"
                                                                             : nullptr;
     if (!what) {
         g = CloseHold{};  // nothing goes on him: shown at once, as before
@@ -11550,7 +11528,7 @@ void ch_tick()
     for (const ApplyNote& a : g_apply_notes)
         if (a.at >= g.t0 && a.h.lo == me.lo && a.h.hi == me.hi)
             ++puts, last = std::max(last, a.at);
-    const char* busy = g_wd_keep.st == 1                                                    ? "the set was still on its way"
+    const char* busy = wd_exact_pending(g.who) || g_wd_keep.st == 1                         ? "the set was still on its way"
                        : g_ol_kick_real || g_ol_kick_force                                   ? "the look was still due"
                        : g_ol_back_real || g_ol_backing_real                                 ? "his own look was still going back on"
                        : g_own_back_real || coll_valid(g_pending)                            ? "her look was still on its way"
@@ -11580,8 +11558,10 @@ void ch_tick()
         for (const auto& i : cur)
             if (!contains(g.copy, i.h))
                 ++only_h;
-        if (only_h == 0 && only_v == 0)
+        if (wd_exact_same(cur, g.copy))
             snprintf(eq, sizeof eq, "1");
+        else if (!only_h && !only_v)
+            snprintf(eq, sizeof eq, "0 (different piece counts)");
         else
             snprintf(eq, sizeof eq, "0 (%d pieces differ, %d in the variant only)", only_h, only_v);
     }
@@ -12140,6 +12120,12 @@ void cc_tick()
 void cc_shutdown()
 {
     editor_pose::stop();
+    if (!g_load_now && !g_load_screen) {
+        cc_player_hide(false, true);
+        cc_gone_tick(true);
+    }
+    g_wd_keep.drop();
+    wd_copy_reset();
     cc_guard(false);  // a reload with the editor open: he can be hurt again as he could before
     cc_lock(false, "the mod unloads");  // #15
     holds_drop();
